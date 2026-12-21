@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=AirDrop
+GenericName=Local File Sharing (LocalSend)
+Comment=Send and receive files over Wi-Fi via AirDrop / LocalSend
+Exec=@AIRDROP_BIN@ settings
+Icon=mactahoe-airdrop
+Terminal=false
+Categories=Network;FileTransfer;Utility;
+Keywords=airdrop;localsend;share;transfer;files;
+NoDisplay=true
+StartupNotify=false

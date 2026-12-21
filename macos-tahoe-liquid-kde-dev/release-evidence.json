@@ -1,0 +1,23 @@
+{
+  "version": "0.108.0",
+  "gallery_commit": "e203511a1595565ad48dfb4ff25886296608b3f9",
+  "scope": "Apps keeps labels readable with smaller icons. The Dock magnifies nearby icons and respects your Apps icon. Downloads labels look smoother, and the battery menu shows Energy Mode, charge status and time remaining.",
+  "checks": [
+    {
+      "command": "Isolated installer source updates from v0.106.14 and v0.107.0 to the v0.108.0 candidate passed with local metadata and Git transport.",
+      "result": "passed"
+    },
+    {
+      "command": "Reused the approved v0.107.0 Wayland coverage and Small icon Xvfb launcher probe for the unchanged combined implementation. See TESTING.md.",
+      "result": "passed"
+    },
+    {
+      "command": "Verified component hashes.",
+      "result": "passed"
+    }
+  ],
+  "captures": [],
+  "approval": "The maintainer explicitly selected recommended v0.108.0 for both editions after reviewing the launcher fix and the v0.107.0 feature previews.",
+  "coverage_limits": "Source updates only. Reused shared desktop checks on Tahoe, including simulated battery changes. No fresh desktop install or separate Golden Gate session.",
+  "source_sha256": "7ca7d0bfa62c8328c7f9ed65c2ebcd1d0c7f83bd0b0246848fa05a4ead5a06fc"
+}

@@ -1,0 +1,1205 @@
+#!/usr/bin/env python3
+"""
+==============================================================================
+RAM Cleaner & Memory Optimizer
+Quits unnecessary idle software, background scripts, and leaked daemons
+to bring memory usage down to a target goal (e.g. 1.7 - 1.8 GB).
+==============================================================================
+"""
+
+import sys
+import os
+import time
+import argparse
+import subprocess
+import signal
+import shutil
+import pwd
+from collections import defaultdict
+import psutil
+
+# ANSI color styling
+class Colors:
+    CYAN = "\033[96m"
+    BLUE = "\033[94m"
+    GREEN = "\033[92m"
+    YELLOW = "\033[93m"
+    RED = "\033[91m"
+    MAGENTA = "\033[95m"
+    BOLD = "\033[1m"
+    DIM = "\033[2m"
+    RESET = "\033[0m"
+
+# Disable colors if not running in a terminal
+if not sys.stdout.isatty():
+    for attr in dir(Colors):
+        if not attr.startswith("__"):
+            setattr(Colors, attr, "")
+
+# Protected process names and binaries (exact match on name or basename)
+PROTECTED_EXACT_NAMES = {
+    # System core, Init & Daemons
+    "systemd", "sd-pam", "kthreadd", "dbus-daemon", "systemd-udevd", "cron",
+    "rtkit-daemon", "accounts-daemon", "polkitd", "upowerd", "udisksd",
+    "networkmanager", "wpa_supplicant", "sshd", "sudo", "su", "login",
+    "getty", "haveged", "systemd-logind", "systemd-journald", "systemd-timesyncd",
+    # Audio Subsystem
+    "pipewire", "wireplumber", "pipewire-pulse", "mpris-proxy", "pulseaudio",
+    # Display Servers & Desktop Window Manager (KDE / Wayland / X11)
+    "xorg", "xwayland", "kwin", "kwin_wayland", "kwin_wayland_wrapper", "kwin_x11",
+    "startplasma-wayland", "plasmashell", "ksmserver", "kded6", "krunner",
+    "kactivitymanagerd", "org_kde_powerdevil", "polkit-kde-authentication-agent-1",
+    "kaccess", "ksecretd", "kwalletd6", "gnome-shell", "mutter", "xfwm4",
+    "xfce4-session", "xfdesktop", "xfce4-panel", "sddm", "sddm-helper",
+    # Hardware applets
+    "blueman-applet", "blueman-tray", "bluetoothd",
+    # Terminal Emulators & Shells
+    "konsole", "alacritty", "kitty", "gnome-terminal", "xterm", "tilix", "tmux", "screen",
+    # Development IDE & Active Agent (Antigravity session protection)
+    "antigravity", "language_server", "hub"
+}
+
+# Known applications eligible for quitting when idle
+KNOWN_APP_DEFINITIONS = [
+    {
+        "id": "spotify",
+        "name": "Spotify Music Player",
+        "match": lambda name, cmd: "spotify" in name or "spotify" in cmd,
+        "systemd_unit": "app-spotify*",
+        "type": "app"
+    },
+    {
+        "id": "discord",
+        "name": "Discord Client",
+        "match": lambda name, cmd: any(k in name or k in cmd for k in ["discord", "vesktop", "webcord", "armcord"]),
+        "systemd_unit": "app-discord*",
+        "type": "app"
+    },
+    {
+        "id": "steam",
+        "name": "Steam Gaming Client",
+        "match": lambda name, cmd: "steam" in name or "steamwebhelper" in name,
+        "systemd_unit": "app-steam*",
+        "type": "app"
+    },
+    {
+        "id": "slack",
+        "name": "Slack Client",
+        "match": lambda name, cmd: "slack" in name or "slack" in cmd.split()[:1],
+        "systemd_unit": "app-slack*",
+        "type": "app"
+    },
+    {
+        "id": "telegram",
+        "name": "Telegram Desktop",
+        "match": lambda name, cmd: "telegram-desktop" in name or "telegram-desktop" in cmd,
+        "systemd_unit": "app-telegram*",
+        "type": "app"
+    },
+    {
+        "id": "signal",
+        "name": "Signal Messenger",
+        "match": lambda name, cmd: "signal-desktop" in name or "signal-desktop" in cmd,
+        "systemd_unit": "app-signal*",
+        "type": "app"
+    },
+    {
+        "id": "whatsapp",
+        "name": "WhatsApp Desktop",
+        "match": lambda name, cmd: "whatsapp-for-linux" in name or "whatsapp-for-linux" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "element",
+        "name": "Element Matrix Client",
+        "match": lambda name, cmd: "element-desktop" in name or "element-desktop" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "skype",
+        "name": "Skype Client",
+        "match": lambda name, cmd: "skypeforlinux" in name or "skypeforlinux" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "zoom",
+        "name": "Zoom Workplace",
+        "match": lambda name, cmd: "zoom" in name or "zoom" in cmd.split()[:1],
+        "type": "app"
+    },
+    {
+        "id": "vlc",
+        "name": "VLC Media Player",
+        "match": lambda name, cmd: "vlc" in name or "vlc" in cmd.split()[:1],
+        "type": "app"
+    },
+    {
+        "id": "mpv",
+        "name": "MPV Media Player",
+        "match": lambda name, cmd: "mpv" in name or "mpv" in cmd.split()[:1],
+        "type": "app"
+    },
+    {
+        "id": "qbittorrent",
+        "name": "qBittorrent Downloader",
+        "match": lambda name, cmd: "qbittorrent" in name or "qbittorrent" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "transmission",
+        "name": "Transmission BitTorrent",
+        "match": lambda name, cmd: any(k in name for k in ["transmission-gtk", "transmission-qt", "transmission-daemon"]),
+        "type": "app"
+    },
+    {
+        "id": "deluge",
+        "name": "Deluge BitTorrent",
+        "match": lambda name, cmd: "deluge" in name or "deluge" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "obsidian",
+        "name": "Obsidian Note Taking",
+        "match": lambda name, cmd: "obsidian" in name or "obsidian" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "postman",
+        "name": "Postman API Platform",
+        "match": lambda name, cmd: "postman" in name or "postman" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "insomnia",
+        "name": "Insomnia REST Client",
+        "match": lambda name, cmd: "insomnia" in name or "insomnia" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "dropbox",
+        "name": "Dropbox Cloud Sync",
+        "match": lambda name, cmd: "dropbox" in name or "dropbox" in cmd.split()[:1],
+        "type": "app"
+    },
+    {
+        "id": "nextcloud",
+        "name": "Nextcloud Desktop Sync",
+        "match": lambda name, cmd: "nextcloud" in name or "nextcloud" in cmd,
+        "type": "app"
+    },
+    {
+        "id": "kdeconnect",
+        "name": "KDE Connect Daemon (idle)",
+        "match": lambda name, cmd: name == "kdeconnectd",
+        "systemd_unit": "kdeconnectd.service",
+        "type": "daemon"
+    },
+    {
+        "id": "baloo",
+        "name": "Baloo File Indexer",
+        "match": lambda name, cmd: name in ("baloo_file", "baloo_file_extractor"),
+        "systemd_unit": "kde-baloo.service",
+        "type": "daemon"
+    },
+    {
+        "id": "localsearch",
+        "name": "Tracker / LocalSearch Indexer",
+        "match": lambda name, cmd: name in ("localsearch-3", "tracker-miner-fs-3"),
+        "type": "daemon"
+    },
+    {
+        "id": "ollama",
+        "name": "Ollama Background Server (idle)",
+        "match": lambda name, cmd: name == "ollama" and "serve" in cmd,
+        "requires_root": True,
+        "systemd_system_unit": "ollama.service",
+        "type": "daemon"
+    },
+    {
+        "id": "sddm-greeter",
+        "name": "Leaked SDDM Login Greeter",
+        "match": lambda name, cmd: "sddm-greeter" in name or "sddm-greeter" in cmd,
+        "requires_root": True,
+        "type": "leaked_daemon"
+    }
+]
+
+# Web browser definitions (included with --include-browsers, --aggressive, or --reset-browsers)
+def _matches_browser(name, cmd, keywords):
+    exe = cmd.split()[0] if cmd.split() else ""
+    if "crashpad" in name or "crashpad" in exe:
+        return False
+    return any(k in name or k in exe for k in keywords)
+
+BROWSER_DEFINITIONS = [
+    {
+        "id": "brave",
+        "name": "Brave Browser",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["brave"]),
+        "type": "browser"
+    },
+    {
+        "id": "chrome",
+        "name": "Google Chrome",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["google-chrome", "chrome", "google-chrome-stable"]),
+        "type": "browser"
+    },
+    {
+        "id": "chromium",
+        "name": "Chromium Browser",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["chromium"]),
+        "type": "browser"
+    },
+    {
+        "id": "firefox",
+        "name": "Mozilla Firefox",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["firefox"]),
+        "type": "browser"
+    },
+    {
+        "id": "edge",
+        "name": "Microsoft Edge",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["msedge"]),
+        "type": "browser"
+    },
+    {
+        "id": "opera",
+        "name": "Opera Browser",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["opera"]),
+        "type": "browser"
+    },
+    {
+        "id": "vivaldi",
+        "name": "Vivaldi Browser",
+        "match": lambda name, cmd: _matches_browser(name, cmd, ["vivaldi"]),
+        "type": "browser"
+    }
+]
+
+# Preferred launcher commands so relaunched browsers inherit wrapper env vars
+BROWSER_LAUNCHER_MAP = {
+    "brave": "brave-browser",
+    "chrome": "google-chrome",
+    "chromium": "chromium",
+    "firefox": "firefox",
+    "edge": "microsoft-edge",
+    "opera": "opera",
+    "vivaldi": "vivaldi",
+}
+
+CHROMIUM_BROWSER_IDS = {"brave", "chrome", "chromium", "edge", "opera", "vivaldi"}
+
+# Bloated desktop portal daemons safe to restart via systemd --user
+PORTAL_BLOAT_THRESHOLD_MB = 100.0
+PORTAL_DEFINITIONS = [
+    {
+        "id": "xdg-desktop-portal-kde",
+        "name": "KDE Desktop Portal (portal-kde)",
+        "match": lambda name, cmd: "xdg-desktop-portal-kde" in name or "xdg-desktop-portal-kde" in cmd,
+        "systemd_unit": "plasma-xdg-desktop-portal-kde.service",
+        "type": "portal",
+    },
+    {
+        "id": "xdg-desktop-portal-gtk",
+        "name": "GTK Desktop Portal (portal-gtk)",
+        "match": lambda name, cmd: "xdg-desktop-portal-gtk" in name or "xdg-desktop-portal-gtk" in cmd,
+        "systemd_unit": "xdg-desktop-portal-gtk.service",
+        "type": "portal",
+    },
+    {
+        "id": "xdg-desktop-portal",
+        "name": "XDG Desktop Portal",
+        "match": lambda name, cmd: name == "xdg-desktop-portal",
+        "systemd_unit": "xdg-desktop-portal.service",
+        "type": "portal",
+    },
+]
+
+class MemoryCandidate:
+    def __init__(self, key, display_name, group_type, systemd_unit=None, requires_root=False):
+        self.key = key
+        self.display_name = display_name
+        self.group_type = group_type
+        self.systemd_unit = systemd_unit
+        self.requires_root = requires_root
+        self.pids = []
+        self.main_pids = []
+        self.launch_cmds = []
+        self.total_rss = 0
+        self.total_cpu = 0.0
+
+    def add_process(self, pid, rss, cpu, cmdline=None):
+        self.pids.append(pid)
+        self.total_rss += rss
+        self.total_cpu += cpu
+        if self.group_type == "browser" and cmdline:
+            has_type_flag = any(arg.startswith("--type=") for arg in cmdline[1:])
+            if not has_type_flag:
+                self.main_pids.append(pid)
+                self.launch_cmds.append(cmdline)
+
+    @property
+    def total_mb(self):
+        return self.total_rss / (1024 * 1024)
+
+    @property
+    def total_gb(self):
+        return self.total_rss / (1024 * 1024 * 1024)
+
+def get_process_memory_bytes(proc):
+    """Returns PSS bytes from /proc/<pid>/smaps_rollup when readable, else RSS."""
+    try:
+        with open(f"/proc/{proc.pid}/smaps_rollup", "r") as f:
+            for line in f:
+                if line.startswith("Pss:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError):
+        pass
+    mem_info = proc.info.get("memory_info")
+    return mem_info.rss if mem_info else 0
+
+def _collect_process_snapshot():
+    """Samples CPU and PSS/RSS memory once across all running processes."""
+    raw_procs = []
+    for p in psutil.process_iter(['pid', 'name', 'cmdline', 'memory_info', 'terminal', 'status']):
+        try:
+            p.cpu_percent(interval=None)
+            raw_procs.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    time.sleep(0.15)
+
+    proc_data = []
+    for p in raw_procs:
+        try:
+            cpu = p.cpu_percent(interval=None)
+            mem = get_process_memory_bytes(p)
+            proc_data.append((p.info, mem, cpu))
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    return proc_data
+
+def get_ancestor_pids():
+    """Gathers all ancestor PIDs up to PID 1 to ensure caller and shell are never killed."""
+    ancestors = set()
+    try:
+        p = psutil.Process(os.getpid())
+        while p:
+            ancestors.add(p.pid)
+            p = p.parent()
+    except Exception:
+        pass
+    return ancestors
+
+def is_protected_process(p_info, ancestors):
+    """Checks if a process is critical to the OS or current interactive session."""
+    pid = p_info["pid"]
+    if pid in ancestors or pid == 1:
+        return True
+
+    name = (p_info.get("name") or "").lower()
+    if name in PROTECTED_EXACT_NAMES:
+        return True
+
+    cmdline_list = p_info.get("cmdline") or []
+    if cmdline_list:
+        exe_basename = os.path.basename(cmdline_list[0]).lower()
+        if exe_basename in PROTECTED_EXACT_NAMES:
+            return True
+        # Antigravity IDE and sub-processes protection
+        if "antigravity" in exe_basename or "antigravity" in cmdline_list[0].lower():
+            return True
+
+    return False
+
+def scan_candidates(include_browsers=False, aggressive=False, proc_data=None, ancestors=None):
+    """Scans running processes and classifies candidate apps and idle scripts."""
+    if ancestors is None:
+        ancestors = get_ancestor_pids()
+    if proc_data is None:
+        proc_data = _collect_process_snapshot()
+
+    candidates = {}
+    active_definitions = list(KNOWN_APP_DEFINITIONS)
+    if include_browsers or aggressive:
+        active_definitions.extend(BROWSER_DEFINITIONS)
+
+    for p_info, rss, cpu in proc_data:
+        pid = p_info["pid"]
+        name = (p_info.get("name") or "").lower()
+        cmd_list = p_info.get("cmdline") or []
+        cmd_str = " ".join(cmd_list).lower()
+
+        # Step A: Match against known applications first
+        matched_known = False
+        for app in active_definitions:
+            if app["match"](name, cmd_str):
+                if pid in ancestors:
+                    continue
+                key = app["id"]
+                if key not in candidates:
+                    candidates[key] = MemoryCandidate(
+                        key, app["name"], app["type"],
+                        systemd_unit=app.get("systemd_unit"),
+                        requires_root=app.get("requires_root", False)
+                    )
+                candidates[key].add_process(pid, rss, cpu, cmdline=cmd_list)
+                matched_known = True
+                break
+
+        if matched_known:
+            continue
+
+        # Step B: Check protected process whitelist
+        if is_protected_process(p_info, ancestors):
+            continue
+
+        # Step C: Detect idle background scripts (python, node, ruby, php, bash)
+        script_interpreters = ["python", "python3", "node", "ruby", "php", "perl"]
+        is_interpreter = any(name == interp or name.startswith(interp) for interp in script_interpreters)
+
+        if is_interpreter and rss > 20 * 1024 * 1024: # > 20MB
+            is_idle = cpu < 1.0
+            is_detached = p_info.get("terminal") is None
+            
+            if is_idle and is_detached:
+                script_label = "Background Worker"
+                if len(cmd_list) > 1:
+                    script_label = os.path.basename(cmd_list[1])
+                key = f"script_{pid}"
+                cand = MemoryCandidate(key, f"Idle Script: {name} ({script_label})", "script")
+                cand.add_process(pid, rss, cpu, cmdline=cmd_list)
+                candidates[key] = cand
+
+        # Step D: Detect zombie / defunct processes
+        if p_info.get("status") == psutil.STATUS_ZOMBIE:
+            key = f"zombie_{pid}"
+            cand = MemoryCandidate(key, f"Defunct/Zombie Process (PID {pid})", "zombie")
+            cand.add_process(pid, rss, cpu, cmdline=cmd_list)
+            candidates[key] = cand
+
+    candidate_list = [c for c in candidates.values() if c.total_rss > 0]
+    candidate_list.sort(key=lambda x: x.total_rss, reverse=True)
+    return candidate_list
+
+def scan_resettable_targets(proc_data=None, ancestors=None):
+    """Scans running browsers and bloated desktop portals eligible for safe reset."""
+    if ancestors is None:
+        ancestors = get_ancestor_pids()
+    if proc_data is None:
+        proc_data = _collect_process_snapshot()
+
+    browsers = {}
+    portals = {}
+
+    for p_info, mem, cpu in proc_data:
+        pid = p_info["pid"]
+        if pid in ancestors:
+            continue
+        name = (p_info.get("name") or "").lower()
+        cmd_list = p_info.get("cmdline") or []
+        cmd_str = " ".join(cmd_list).lower()
+
+        matched = False
+        for app in BROWSER_DEFINITIONS:
+            if app["match"](name, cmd_str):
+                key = app["id"]
+                if key not in browsers:
+                    browsers[key] = MemoryCandidate(key, app["name"], "browser")
+                browsers[key].add_process(pid, mem, cpu, cmdline=cmd_list)
+                matched = True
+                break
+        if matched:
+            continue
+
+        for portal in PORTAL_DEFINITIONS:
+            if portal["match"](name, cmd_str):
+                key = portal["id"]
+                if key not in portals:
+                    portals[key] = MemoryCandidate(
+                        key, portal["name"], "portal",
+                        systemd_unit=portal.get("systemd_unit")
+                    )
+                portals[key].add_process(pid, mem, cpu, cmdline=cmd_list)
+                break
+
+    browser_list = [b for b in browsers.values() if b.total_rss > 0 and b.main_pids]
+    portal_list = [p for p in portals.values() if p.total_mb >= PORTAL_BLOAT_THRESHOLD_MB]
+
+    browser_list.sort(key=lambda x: x.total_rss, reverse=True)
+    portal_list.sort(key=lambda x: x.total_rss, reverse=True)
+    return browser_list, portal_list
+
+def _ollama_has_loaded_model() -> bool:
+    """Return True if Ollama currently has a model loaded in RAM/VRAM."""
+    try:
+        import urllib.request, json
+        with urllib.request.urlopen("http://127.0.0.1:11434/api/ps", timeout=0.6) as resp:
+            data = json.loads(resp.read().decode("utf-8", "ignore"))
+            return bool(data.get("models"))
+    except Exception:
+        return False
+
+
+def drop_kernel_caches():
+    """Flushes Linux pagecache, dentries, and inodes and compacts memory."""
+    shell_cmd = "sync; echo 3 > /proc/sys/vm/drop_caches; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true"
+    try:
+        if os.geteuid() == 0:
+            res = subprocess.run(["sh", "-c", shell_cmd], capture_output=True, text=True)
+            if res.returncode == 0:
+                return True, "Kernel pagecache/dentries/inodes dropped & memory compacted."
+            return False, (res.stderr or "Failed to drop kernel caches.").strip()
+
+        # 1. Try non-interactive sudo first (fast, never blocks on password).
+        ret = subprocess.run(["sudo", "-n", "sh", "-c", shell_cmd], capture_output=True, text=True)
+        if ret.returncode == 0:
+            return True, "Kernel caches dropped & memory compacted (sudo)."
+
+        # 2. Try graphical/polkit pkexec if a desktop display is present.
+        if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+            if shutil.which("pkexec"):
+                ret = subprocess.run(["pkexec", "sh", "-c", shell_cmd], capture_output=True, text=True)
+                if ret.returncode == 0:
+                    return True, "Kernel caches dropped & memory compacted (pkexec)."
+
+        # 3. Fallback to interactive sudo only on a real TTY.
+        if sys.stdin.isatty():
+            ret = subprocess.run(["sudo", "sh", "-c", shell_cmd], text=True)
+            if ret.returncode == 0:
+                return True, "Kernel caches dropped & memory compacted (sudo)."
+
+        return False, "Root authentication needed to drop kernel caches."
+    except Exception as e:
+        return False, str(e)
+
+
+def print_top_consumers(proc_data, limit=8):
+    """Print top RAM consumers grouped by process name so users know what holds memory."""
+    grouped = defaultdict(int)
+    for p_info, mem, _cpu in proc_data:
+        name = (p_info.get("name") or "unknown").strip()
+        grouped[name] += mem
+    top = sorted(grouped.items(), key=lambda kv: kv[1], reverse=True)[:limit]
+    if not top:
+        return
+    print(f"\n{Colors.BOLD}Top Active RAM Consumers:{Colors.RESET}")
+    print(f"{'Process':<30} | {'RAM (MB)':>10} | {'RAM (GB)':>8}")
+    print("-" * 56)
+    for name, total_bytes in top:
+        mb = total_bytes / (1024 * 1024)
+        print(f"{name[:30]:<30} | {mb:>10.1f} | {mb / 1024:>7.2f}G")
+    print("-" * 56)
+
+def terminate_candidate(candidate, dry_run=False):
+    """
+    Terminates candidate processes cleanly using systemd stop if available,
+    falling back to SIGTERM and SIGKILL.
+    """
+    if dry_run:
+        return "dry_run", 0
+
+    # 1. If application is registered as a user systemd service (e.g. app-spotify* on KDE Plasma)
+    if candidate.systemd_unit and os.geteuid() != 0:
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "stop", candidate.systemd_unit],
+                capture_output=True, text=True, timeout=3
+            )
+            time.sleep(0.3)
+            # Check if processes are gone
+            any_alive = any(psutil.pid_exists(p) for p in candidate.pids)
+            if not any_alive:
+                return "done", len(candidate.pids)
+        except Exception:
+            pass
+
+    # 2. If candidate requires root privileges (like sddm-greeter or ollama.service)
+    if candidate.requires_root and os.geteuid() != 0:
+        if candidate.key == "ollama":
+            if _ollama_has_loaded_model():
+                return "skipped_busy", 0
+            cmd = ["systemctl", "stop", "ollama.service"]
+            res = subprocess.run(["sudo", "-n", *cmd], capture_output=True, text=True)
+            if res.returncode != 0 and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")) and shutil.which("pkexec"):
+                res = subprocess.run(["pkexec", *cmd], capture_output=True, text=True)
+            if res.returncode == 0:
+                return "done", len(candidate.pids)
+            return "needs_sudo", 0
+        killed_count = 0
+        for pid in candidate.pids:
+            try:
+                res = subprocess.run(["sudo", "kill", "-9", str(pid)])
+                if res.returncode == 0:
+                    killed_count += 1
+            except Exception:
+                pass
+        
+        # In case there are child/zombie greeter processes
+        subprocess.run(["sudo", "pkill", "-9", "-f", "sddm-greeter"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        time.sleep(0.3)
+
+        # Verify if PIDs actually died
+        still_alive = [p for p in candidate.pids if psutil.pid_exists(p)]
+        if still_alive:
+            return "needs_sudo", 0
+        return "done", len(candidate.pids)
+
+    # 3. Standard SIGTERM -> SIGKILL flow
+    killed_count = 0
+    active_procs = []
+
+    for pid in candidate.pids:
+        try:
+            p = psutil.Process(pid)
+            p.terminate()
+            active_procs.append(p)
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    gone, alive = psutil.wait_procs(active_procs, timeout=1.0)
+    killed_count += len(gone)
+
+    for p in alive:
+        try:
+            p.kill()
+            killed_count += 1
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    time.sleep(0.2)
+    still_alive = [p for p in candidate.pids if psutil.pid_exists(p)]
+    if still_alive:
+        return "needs_sudo", killed_count
+    return "done", killed_count
+
+def _get_user_run_context():
+    """Returns (uid, gid, env) for running user-session GUI/systemd commands safely even under sudo."""
+    env = os.environ.copy()
+    if os.geteuid() != 0:
+        return None, None, env
+
+    sudo_uid = os.environ.get("SUDO_UID")
+    sudo_gid = os.environ.get("SUDO_GID")
+    if not sudo_uid:
+        return 0, 0, None
+
+    uid = int(sudo_uid)
+    gid = int(sudo_gid) if sudo_gid else uid
+    try:
+        pw = pwd.getpwuid(uid)
+        env["HOME"] = pw.pw_dir
+        env["USER"] = pw.pw_name
+        env["LOGNAME"] = pw.pw_name
+    except KeyError:
+        pass
+
+    runtime_dir = f"/run/user/{uid}"
+    env.setdefault("XDG_RUNTIME_DIR", runtime_dir)
+    bus_path = f"{runtime_dir}/bus"
+    if os.path.exists(bus_path):
+        env.setdefault("DBUS_SESSION_BUS_ADDRESS", f"unix:path={bus_path}")
+    return uid, gid, env
+
+def _make_drop_privs_fn(uid, gid):
+    """Creates a preexec_fn to drop root privileges back to the desktop user."""
+    if uid is None or gid is None or os.geteuid() != 0:
+        return None
+    def _drop():
+        os.setgid(gid)
+        os.setuid(uid)
+    return _drop
+
+def _build_browser_restore_cmd(candidate):
+    """Builds a session-preserving relaunch command for a running browser."""
+    orig_cmd = candidate.launch_cmds[0] if candidate.launch_cmds else []
+    preferred_bin = BROWSER_LAUNCHER_MAP.get(candidate.key)
+    exe = shutil.which(preferred_bin) if preferred_bin else None
+    if not exe and orig_cmd:
+        exe = orig_cmd[0]
+    if not exe:
+        return []
+
+    preserved_flags = []
+    for arg in orig_cmd[1:]:
+        if arg.startswith("-") and arg not in ("--restore-last-session", "--no-startup-window"):
+            preserved_flags.append(arg)
+
+    cmd = [exe] + preserved_flags
+    if candidate.key in CHROMIUM_BROWSER_IDS:
+        cmd.append("--restore-last-session")
+    return cmd
+
+def reset_browser_candidate(candidate, dry_run=False):
+    """Gracefully closes a bloated browser and relaunches it with open tabs restored."""
+    restore_cmd = _build_browser_restore_cmd(candidate)
+    if not restore_cmd:
+        return "error", "Could not determine browser executable."
+
+    uid, gid, user_env = _get_user_run_context()
+    if user_env is None:
+        return "needs_user", "Refusing to relaunch GUI browser as direct root without SUDO_UID."
+
+    if dry_run:
+        return "dry_run", " ".join(restore_cmd)
+
+    target_pids = candidate.main_pids or candidate.pids[:1]
+    for pid in target_pids:
+        try:
+            psutil.Process(pid).terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+    deadline = time.time() + 6.0
+    while time.time() < deadline:
+        if not any(psutil.pid_exists(p) for p in candidate.pids):
+            break
+        time.sleep(0.2)
+
+    still_alive = [p for p in candidate.pids if psutil.pid_exists(p)]
+    if still_alive:
+        for pid in still_alive:
+            try:
+                psutil.Process(pid).terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        time.sleep(1.5)
+        if any(psutil.pid_exists(p) for p in candidate.pids):
+            return "timeout", "Browser processes still exiting; skipped relaunch to protect profile."
+
+    try:
+        subprocess.Popen(
+            restore_cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            env=user_env,
+            preexec_fn=_make_drop_privs_fn(uid, gid),
+        )
+        time.sleep(2.0)
+        return "done", " ".join(restore_cmd)
+    except Exception as e:
+        return "error", str(e)
+
+def reset_portal_candidate(candidate, dry_run=False):
+    """Restarts a bloated XDG desktop portal daemon via systemd --user."""
+    if dry_run:
+        return "dry_run", candidate.systemd_unit or "SIGTERM"
+
+    uid, gid, user_env = _get_user_run_context()
+    if candidate.systemd_unit and user_env is not None:
+        try:
+            res = subprocess.run(
+                ["systemctl", "--user", "restart", candidate.systemd_unit],
+                capture_output=True, text=True, timeout=5,
+                env=user_env,
+                preexec_fn=_make_drop_privs_fn(uid, gid),
+            )
+            if res.returncode == 0:
+                time.sleep(0.4)
+                return "done", f"restarted {candidate.systemd_unit}"
+        except Exception:
+            pass
+
+    for pid in candidate.pids:
+        try:
+            psutil.Process(pid).terminate()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+    time.sleep(0.4)
+    return "done", "terminated (auto-respawns on demand)"
+
+def render_ram_bar(used_bytes, total_bytes, width=22):
+    """Renders a colored ASCII progress bar representing RAM usage."""
+    ratio = min(max(used_bytes / total_bytes, 0.0), 1.0)
+    filled = int(round(width * ratio))
+    bar = "█" * filled + "░" * (width - filled)
+    pct = ratio * 100
+    
+    if pct < 25:
+        color = Colors.GREEN
+    elif pct < 60:
+        color = Colors.YELLOW
+    else:
+        color = Colors.RED
+        
+    return f"{color}[{bar}] {used_bytes / (1024**3):.2f} GB / {total_bytes / (1024**3):.2f} GB ({pct:.1f}%){Colors.RESET}"
+
+def print_header(target_gb):
+    vm = psutil.virtual_memory()
+    used_gb = vm.used / (1024**3)
+    avail_gb = vm.available / (1024**3)
+    needed_gb = max(0.0, used_gb - target_gb)
+    
+    print(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.CYAN}            ⚡  RAM CLEANER & MEMORY OPTIMIZER  ⚡{Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
+    print(f"  {Colors.BOLD}Current Memory :{Colors.RESET} {render_ram_bar(vm.used, vm.total)}")
+    print(f"  {Colors.BOLD}Available RAM  :{Colors.RESET} {Colors.CYAN}{avail_gb:.2f} GB{Colors.RESET} (reclaimable cache + free)")
+    print(f"  {Colors.BOLD}Target Goal    :{Colors.RESET} {Colors.GREEN}{target_gb:.2f} GB{Colors.RESET}")
+    if needed_gb > 0:
+        print(f"  {Colors.BOLD}Need to Free   :{Colors.RESET} {Colors.YELLOW}{needed_gb:.2f} GB{Colors.RESET}")
+    else:
+        print(f"  {Colors.BOLD}Status         :{Colors.RESET} {Colors.GREEN}✓ Memory is already below target!{Colors.RESET}")
+    print(f"{Colors.CYAN}{'-' * 68}{Colors.RESET}\n")
+
+def print_resettable_table(reset_browsers, reset_portals):
+    """Prints browsers and bloated desktop portals eligible for non-destructive reset."""
+    combined = reset_browsers + reset_portals
+    if not combined:
+        return
+    print(f"\n{Colors.BOLD}Resettable Bloated Browsers & Portals (Keeps Tabs / Session):{Colors.RESET}")
+    print(f"{'#':<3} | {'Process / Service':<34} | {'PIDs':<5} | {'PSS (MB)':<12} | {'Category'}")
+    print("-" * 68)
+    for idx, item in enumerate(combined, 1):
+        badge = f"{Colors.MAGENTA}[Browser]{Colors.RESET}" if item.group_type == "browser" else f"{Colors.CYAN}[Portal]{Colors.RESET}"
+        print(f"{idx:<3} | {item.display_name[:34]:<34} | {len(item.pids):<5} | {item.total_mb:>9.1f} MB | {badge}")
+    total_mb = sum(i.total_mb for i in combined)
+    print("-" * 68)
+    print(f"{Colors.BOLD}Total Resettable Footprint: {Colors.CYAN}{total_mb / 1024:.2f} GB ({total_mb:.1f} MB){Colors.RESET}\n")
+
+def run_reset_actions(browsers_to_reset, portals_to_reset, dry_run=False):
+    """Executes non-destructive resets for bloated browsers and desktop portals."""
+    if not browsers_to_reset and not portals_to_reset:
+        print(f"{Colors.GREEN}[✓] No running browsers or bloated portals need a reset.{Colors.RESET}")
+        return
+
+    print(f"\n{Colors.BOLD}{Colors.MAGENTA}[↻] Resetting bloated browsers/portals (non-destructive)...{Colors.RESET}")
+    for b in browsers_to_reset:
+        print(f"    - Resetting {Colors.BOLD}{b.display_name}{Colors.RESET} ({b.total_mb:.1f} MB across {len(b.pids)} procs)...", end="", flush=True)
+        status, info = reset_browser_candidate(b, dry_run=dry_run)
+        if status == "dry_run":
+            print(f" {Colors.CYAN}[DRY-RUN: {info}]{Colors.RESET}")
+        elif status == "done":
+            print(f" {Colors.GREEN}[RESTORED TABS]{Colors.RESET}")
+        else:
+            print(f" {Colors.YELLOW}[{status.upper()}: {info}]{Colors.RESET}")
+
+    for p in portals_to_reset:
+        print(f"    - Restarting {Colors.BOLD}{p.display_name[:34]}{Colors.RESET} ({p.total_mb:.1f} MB)...", end="", flush=True)
+        status, info = reset_portal_candidate(p, dry_run=dry_run)
+        if status == "dry_run":
+            print(f" {Colors.CYAN}[DRY-RUN: {info}]{Colors.RESET}")
+        elif status == "done":
+            print(f" {Colors.GREEN}[DONE]{Colors.RESET}")
+        else:
+            print(f" {Colors.YELLOW}[{status.upper()}: {info}]{Colors.RESET}")
+
+def print_cleanup_results(vm_before, vm_after, target_gb, needs_sudo_apps=None):
+    """Prints standardized before/after memory comparison."""
+    initial_used_gb = vm_before.used / (1024**3)
+    after_used_gb = vm_after.used / (1024**3)
+    freed_gb = max(0.0, initial_used_gb - after_used_gb)
+
+    print(f"\n{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.CYAN}                      CLEANUP RESULTS                      {Colors.RESET}")
+    print(f"{Colors.BOLD}{Colors.CYAN}{'=' * 68}{Colors.RESET}")
+    print(f"  {Colors.BOLD}RAM Before :{Colors.RESET} {render_ram_bar(vm_before.used, vm_before.total)}")
+    print(f"  {Colors.BOLD}RAM After  :{Colors.RESET} {render_ram_bar(vm_after.used, vm_after.total)}")
+    print(f"  {Colors.BOLD}RAM Freed  :{Colors.RESET} {Colors.GREEN}{freed_gb:.2f} GB ({freed_gb * 1024:.0f} MB){Colors.RESET}")
+    print(f"{Colors.CYAN}{'-' * 68}{Colors.RESET}")
+
+    if after_used_gb <= target_gb:
+        print(f"\n{Colors.BOLD}{Colors.GREEN}✓ SUCCESS: Memory usage successfully brought down to {after_used_gb:.2f} GB (below {target_gb:.2f} GB target)!{Colors.RESET}\n")
+    else:
+        print(f"\n{Colors.BOLD}{Colors.YELLOW}ℹ Memory currently at {after_used_gb:.2f} GB.{Colors.RESET}")
+        print(f"  Target of {target_gb:.2f} GB is {after_used_gb - target_gb:.2f} GB away.")
+        if needs_sudo_apps:
+            print(f"  {Colors.RED}* Note: {', '.join(needs_sudo_apps)} requires root.{Colors.RESET}")
+            print(f"  {Colors.YELLOW}  Run: sudo ~/.local/bin/ram-cleaner -y -c{Colors.RESET}")
+            print(f"  {Colors.DIM}  (Or install globally: sudo cp ~/.local/bin/ram-cleaner /usr/local/bin/){Colors.RESET}")
+        print(f"  {Colors.DIM}* Note: Active IDE + KDE desktop baseline typically uses ~2.0–3.0 GB while open.{Colors.RESET}\n")
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Clean idle/unnecessary software, reset bloated browsers/portals, and optimize Linux RAM."
+    )
+    parser.add_argument(
+        "--target", "-t", type=float, default=1.8,
+        help="Target RAM usage in GB (default: 1.8 GB)"
+    )
+    parser.add_argument(
+        "--auto", "-y", action="store_true",
+        help="Auto-clean mode: automatically quit candidates until target RAM is met without prompting"
+    )
+    parser.add_argument(
+        "--all", "-a", action="store_true",
+        help="Quit all detected idle software regardless of whether target is met"
+    )
+    parser.add_argument(
+        "--dry-run", "-n", action="store_true",
+        help="Simulate run without actually quitting or restarting any applications"
+    )
+    parser.add_argument(
+        "--include-browsers", "-b", action="store_true",
+        help="Include web browsers (Chrome, Firefox, Chromium, Brave) in quit candidates"
+    )
+    parser.add_argument(
+        "--reset-browsers", "-r", action="store_true",
+        help="Gracefully restart running browsers with session restore (--restore-last-session) to clear leaked RAM while keeping open tabs"
+    )
+    parser.add_argument(
+        "--reset-portals", action="store_true",
+        help="Restart bloated desktop portal services (e.g. xdg-desktop-portal-kde > 100 MB)"
+    )
+    parser.add_argument(
+        "--reset", "-R", action="store_true",
+        help="Full non-destructive reset: restart bloated browsers (keeping tabs), restart bloated portals, and drop kernel caches"
+    )
+    parser.add_argument(
+        "--aggressive", action="store_true",
+        help="Aggressive cleanup: include browsers and all idle background dev workers"
+    )
+    parser.add_argument(
+        "--drop-cache", "-c", action="store_true",
+        help="Flush kernel pagecache and directory buffers via drop_caches"
+    )
+    parser.add_argument(
+        "--status", "-s", action="store_true",
+        help="Show current memory statistics, candidates, and resettable browsers/portals without making changes"
+    )
+    parser.add_argument(
+        "--quiet-maintenance", action="store_true",
+        help="Non-destructive background maintenance: reap stale idle kioworkers, restart bloated portals (>140 MB), and drop caches only when permitted without prompting"
+    )
+
+    args = parser.parse_args()
+
+    if args.quiet_maintenance:
+        vm_now = psutil.virtual_memory()
+        if (vm_now.used / (1024**3)) <= args.target:
+            return
+        now = time.time()
+        # Reap stale idle kioworker processes older than 5 minutes.
+        for proc in psutil.process_iter(["pid", "name", "create_time", "uids"]):
+            try:
+                uids = proc.info.get("uids")
+                if uids is None or uids.real != os.getuid():
+                    continue
+                if (proc.info["name"] or "") != "kioworker":
+                    continue
+                if now - (proc.info["create_time"] or now) < 300:
+                    continue
+                if proc.cpu_percent(interval=None) > 0.5:
+                    continue
+                if not args.dry_run:
+                    proc.terminate()
+            except (psutil.NoSuchProcess, psutil.AccessDenied):
+                pass
+        # Restart bloated desktop portal service cleanly without closing user apps.
+        ancestors = get_ancestor_pids()
+        proc_data = _collect_process_snapshot()
+        _, reset_portals = scan_resettable_targets(proc_data=proc_data, ancestors=ancestors)
+        big_portals = [p for p in reset_portals if p.total_mb >= 140.0]
+        if big_portals and not args.dry_run:
+            run_reset_actions([], big_portals, dry_run=False)
+        # Drop caches silently only when already root or passwordless sudo is available.
+        if not args.dry_run:
+            if os.geteuid() == 0:
+                drop_kernel_caches()
+            elif shutil.which("sudo"):
+                chk = subprocess.run(["sudo", "-n", "true"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                if chk.returncode == 0:
+                    subprocess.run(
+                        ["sudo", "-n", "sh", "-c", "sync && echo 3 > /proc/sys/vm/drop_caches && echo 1 > /proc/sys/vm/compact_memory"],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        check=False,
+                    )
+        return
+
+    do_reset_browsers = args.reset_browsers or args.reset
+    do_reset_portals = args.reset_portals or args.reset
+    do_drop_cache = args.drop_cache or args.reset or (not args.status and not args.dry_run)
+
+    vm_initial = psutil.virtual_memory()
+    # Drop caches early when requested or when plain `ram-cleaner` runs above target.
+    if do_drop_cache and (args.drop_cache or args.reset or (vm_initial.used / (1024**3)) > args.target):
+        if args.dry_run:
+            print(f"{Colors.CYAN}[DRY-RUN] Would flush kernel pagecache & directory caches via drop_caches + compact_memory.{Colors.RESET}")
+        else:
+            success, msg = drop_kernel_caches()
+            if success:
+                print(f"{Colors.GREEN}[✓] {msg}{Colors.RESET}")
+            else:
+                print(f"{Colors.YELLOW}[!] {msg}{Colors.RESET}")
+
+    print_header(args.target)
+
+    # Scan processes once for both quittable candidates and resettable browsers/portals
+    print(f"{Colors.DIM}[*] Scanning running processes, browsers, and desktop portals...{Colors.RESET}")
+    ancestors = get_ancestor_pids()
+    proc_data = _collect_process_snapshot()
+    candidates = scan_candidates(
+        include_browsers=args.include_browsers,
+        aggressive=args.aggressive,
+        proc_data=proc_data,
+        ancestors=ancestors,
+    )
+    reset_browsers, reset_portals = scan_resettable_targets(proc_data=proc_data, ancestors=ancestors)
+
+    # Print candidate list table if any
+    if candidates:
+        print(f"\n{Colors.BOLD}Detected Quittable Software & Scripts:{Colors.RESET}")
+        print(f"{'#':<3} | {'Application / Script':<34} | {'PIDs':<5} | {'PSS (MB)':<12} | {'Category'}")
+        print("-" * 68)
+
+        for idx, c in enumerate(candidates, 1):
+            type_badge = f"{Colors.BLUE}[App]{Colors.RESET}"
+            if c.group_type == "script":
+                type_badge = f"{Colors.YELLOW}[Script]{Colors.RESET}"
+            elif c.group_type == "browser":
+                type_badge = f"{Colors.MAGENTA}[Browser]{Colors.RESET}"
+            elif c.group_type == "leaked_daemon":
+                type_badge = f"{Colors.RED}[Leaked]{Colors.RESET}"
+
+            print(f"{idx:<3} | {c.display_name[:34]:<34} | {len(c.pids):<5} | {c.total_mb:>9.1f} MB | {type_badge}")
+
+        total_candidate_mb = sum(c.total_mb for c in candidates)
+        print("-" * 68)
+        print(f"{Colors.BOLD}Total Reclaimable Memory from Quittable Candidates: {Colors.GREEN}{total_candidate_mb / 1024:.2f} GB ({total_candidate_mb:.1f} MB){Colors.RESET}\n")
+    else:
+        total_candidate_mb = 0.0
+        print(f"{Colors.GREEN}[✓] No idle/unnecessary background apps detected.{Colors.RESET}")
+
+    print_resettable_table(reset_browsers, reset_portals)
+
+    if args.status:
+        return
+
+    vm_before = psutil.virtual_memory()
+    initial_used_gb = vm_before.used / (1024**3)
+
+    # Non-interactive explicit reset flags (-r / --reset-portals / -R)
+    did_reset = do_reset_browsers or do_reset_portals
+    if did_reset:
+        browsers_target = reset_browsers if do_reset_browsers else []
+        portals_target = reset_portals if do_reset_portals else []
+        run_reset_actions(browsers_target, portals_target, dry_run=args.dry_run)
+        if not (candidates and (args.auto or args.all)):
+            vm_after = psutil.virtual_memory()
+            print_cleanup_results(vm_before, vm_after, args.target)
+            return
+
+    if not candidates and not (reset_browsers or reset_portals):
+        vm_after = psutil.virtual_memory()
+        if do_drop_cache and vm_after.used < vm_initial.used:
+            print_cleanup_results(vm_initial, vm_after, args.target)
+        else:
+            print(f"Current used RAM: {vm_after.used / (1024**3):.2f} GB\n")
+        print_top_consumers(proc_data)
+        return
+
+    if initial_used_gb <= args.target and not args.all:
+        if did_reset:
+            vm_after = psutil.virtual_memory()
+            print_cleanup_results(vm_before, vm_after, args.target)
+            return
+        print(f"{Colors.GREEN}[✓] RAM usage ({initial_used_gb:.2f} GB) is already below your target of {args.target:.2f} GB.{Colors.RESET}")
+        print("No applications need to be stopped.")
+        return
+
+    needed_to_free_gb = max(0.0, initial_used_gb - args.target)
+    selected_candidates = []
+
+    if args.all:
+        selected_candidates = candidates
+    elif args.auto:
+        accumulated_gb = 0.0
+        for c in candidates:
+            selected_candidates.append(c)
+            accumulated_gb += c.total_gb
+            if accumulated_gb >= needed_to_free_gb:
+                break
+    else:
+        print(f"{Colors.BOLD}Actions:{Colors.RESET}")
+        if candidates:
+            print(f"  {Colors.GREEN}[1]{Colors.RESET} Auto-quit idle apps to reach target ({args.target:.2f} GB)")
+            print(f"  {Colors.YELLOW}[2]{Colors.RESET} Quit all detected idle candidates ({total_candidate_mb / 1024:.2f} GB)")
+            print(f"  {Colors.CYAN}[3]{Colors.RESET} Select specific apps to quit (by number)")
+        if reset_browsers or reset_portals:
+            print(f"  {Colors.MAGENTA}[r]{Colors.RESET} Reset bloated browser(s) (keeps open tabs) & bloated portals")
+        print(f"  {Colors.BLUE}[c]{Colors.RESET} Flush kernel caches via drop_caches")
+        print(f"  {Colors.DIM}[q]{Colors.RESET} Cancel and exit")
+
+        default_choice = "1" if candidates else ("r" if (reset_browsers or reset_portals) else "q")
+        options_hint = "/".join(
+            (["1", "2", "3"] if candidates else [])
+            + (["r"] if (reset_browsers or reset_portals) else [])
+            + ["c", "q"]
+        )
+        try:
+            choice = input(f"\n{Colors.BOLD}Enter choice [{options_hint}] (default: {default_choice}): {Colors.RESET}").strip().lower()
+        except (KeyboardInterrupt, EOFError):
+            print("\nAborted.")
+            return
+
+        if choice == "":
+            choice = default_choice
+
+        if choice == "1" and candidates:
+            accumulated_gb = 0.0
+            for c in candidates:
+                selected_candidates.append(c)
+                accumulated_gb += c.total_gb
+                if accumulated_gb >= needed_to_free_gb:
+                    break
+        elif choice == "2" and candidates:
+            selected_candidates = candidates
+        elif choice == "3" and candidates:
+            try:
+                raw_nums = input("Enter comma-separated numbers to quit (e.g. 1, 2): ").strip()
+                indexes = [int(n.strip()) for n in raw_nums.split(",") if n.strip().isdigit()]
+                selected_candidates = [candidates[i - 1] for i in indexes if 1 <= i <= len(candidates)]
+            except Exception:
+                print(f"{Colors.RED}Invalid selection. Aborted.{Colors.RESET}")
+                return
+        elif choice == "r" and (reset_browsers or reset_portals):
+            run_reset_actions(reset_browsers, reset_portals, dry_run=args.dry_run)
+            vm_after = psutil.virtual_memory()
+            print_cleanup_results(vm_before, vm_after, args.target)
+            return
+        elif choice == "c":
+            if args.dry_run:
+                print(f"{Colors.CYAN}[DRY-RUN] Would drop kernel caches.{Colors.RESET}")
+            else:
+                success, msg = drop_kernel_caches()
+                print(f"{Colors.GREEN if success else Colors.YELLOW}[*] {msg}{Colors.RESET}")
+            return
+        else:
+            print("Cancelled. No changes made.")
+            return
+
+    if not selected_candidates:
+        print("No candidates selected. Exiting.")
+        return
+
+    # Terminate selected candidates
+    print(f"\n{Colors.BOLD}{Colors.YELLOW}[!] Quitting selected software...{Colors.RESET}")
+    needs_sudo_apps = []
+    for c in selected_candidates:
+        print(f"    - Quitting {Colors.BOLD}{c.display_name}{Colors.RESET} ({c.total_mb:.1f} MB across {len(c.pids)} procs)...", end="", flush=True)
+        if args.dry_run:
+            print(f" {Colors.CYAN}[DRY-RUN - SKIPPED]{Colors.RESET}")
+        else:
+            status, count = terminate_candidate(c, dry_run=args.dry_run)
+            if status == "needs_sudo":
+                print(f" {Colors.RED}[REQUIRES SUDO]{Colors.RESET}")
+                needs_sudo_apps.append(c.display_name)
+            else:
+                print(f" {Colors.GREEN}[DONE]{Colors.RESET}")
+
+    if not args.dry_run:
+        time.sleep(0.5)
+        if reset_portals:
+            run_reset_actions([], reset_portals, dry_run=False)
+
+    vm_after = psutil.virtual_memory()
+    print_cleanup_results(vm_initial, vm_after, args.target, needs_sudo_apps=needs_sudo_apps)
+    if (vm_after.used / (1024**3)) > args.target:
+        print_top_consumers(_collect_process_snapshot())
+
+if __name__ == "__main__":
+    main()

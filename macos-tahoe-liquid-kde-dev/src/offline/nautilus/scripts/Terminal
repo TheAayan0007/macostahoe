@@ -1,0 +1,13 @@
+#!/bin/sh
+# Open a terminal in the current Nautilus folder.
+if command -v gnome-terminal >/dev/null 2>&1; then
+    exec gnome-terminal
+elif command -v konsole >/dev/null 2>&1; then
+    exec konsole
+elif command -v kitty >/dev/null 2>&1; then
+    exec kitty
+elif command -v xdg-terminal-exec >/dev/null 2>&1; then
+    exec xdg-terminal-exec
+else
+    exec xterm
+fi

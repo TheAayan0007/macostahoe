@@ -1,0 +1,24 @@
+{
+    "KPlugin": {
+        "Authors": [
+            {
+                "Name": "Aayan Singh (modified from Lester Cordero Murillo / lestercorderomurillo)"
+            }
+        ],
+        "Category": "Plasma 6.0 theme",
+        "Description": "MacTahoeLiquidKde Light by Lester Cordero Murillo (modified by Aayan Singh)",
+        "Description[zh_CN]": "MacTahoe 苹果主题，由 Lester Cordero Murillo (modified by Aayan Singh) 设计制作",
+        "EnabledByDefault": true,
+        "Id": "MacTahoeLiquidKde-Light",
+        "License": "GPL-3.0",
+        "Name": "MacTahoeLiquidKde-Light",
+        "Name[zh_CN]": "MacTahoe 苹果",
+        "Version": "6.2.0",
+        "Website": "https://github.com/lestercorderomurillo/macos-tahoe-liquid-kde",
+        "Name[pt_BR]": "MacTahoeLiquidKde-Light",
+        "Description[pt_BR]": "MacTahoeLiquidKde claro por Lester Cordero Murillo (modified by Aayan Singh)",
+        "Name[de]": "MacTahoeLiquidKde-Light",
+        "Description[de]": "MacTahoeLiquidKde Hell von Lester Cordero Murillo (modified by Aayan Singh)"
+    },
+    "X-Plasma-API": "5.0"
+}
